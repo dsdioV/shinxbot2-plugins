@@ -5,15 +5,20 @@
 #include <jsoncpp/json/json.h>
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <netdb.h>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 namespace openai_internal {
@@ -428,6 +433,247 @@ inline void send_forward_text(const std::string &content, const msg_meta &conf,
         J["user_id"] = conf.user_id;
         conf.p->cq_send("send_private_forward_msg", J);
     }
+}
+
+inline bool is_blocked_ipv4(uint32_t ip)
+{
+    const uint8_t a = static_cast<uint8_t>((ip >> 24) & 0xFFu);
+    const uint8_t b = static_cast<uint8_t>((ip >> 16) & 0xFFu);
+    const uint8_t c = static_cast<uint8_t>((ip >> 8) & 0xFFu);
+    if (a == 0) return true;                                  // 0.0.0.0/8
+    if (a == 10) return true;                                 // 10.0.0.0/8
+    if (a == 100 && (b & 0xC0u) == 64) return true;           // 100.64.0.0/10 (CGNAT/Tailscale)
+    if (a == 127) return true;                                // 127.0.0.0/8
+    if (a == 169 && b == 254) return true;                    // 169.254.0.0/16
+    if (a == 172 && (b & 0xF0u) == 16) return true;           // 172.16.0.0/12 (RFC1918/Docker)
+    if (a == 192 && b == 0 && c == 0) return true;            // 192.0.0.0/24
+    if (a == 192 && b == 0 && c == 2) return true;            // 192.0.2.0/24
+    if (a == 192 && b == 168) return true;                    // 192.168.0.0/16
+    if (a == 198 && (b == 18 || b == 19)) return true;        // 198.18.0.0/15
+    if (a == 198 && b == 51 && c == 100) return true;         // 198.51.100.0/24
+    if (a == 203 && b == 0 && c == 113) return true;          // 203.0.113.0/24
+    if (a >= 224) return true;                                // multicast & reserved
+    return false;
+}
+
+inline bool is_blocked_ipv6(const struct in6_addr &addr)
+{
+    const uint8_t *b = addr.s6_addr;
+    bool all_zero = true;
+    for (int i = 0; i < 16; ++i) {
+        if (b[i] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) return true;
+
+    bool is_loopback = true;
+    for (int i = 0; i < 15; ++i) {
+        if (b[i] != 0) {
+            is_loopback = false;
+            break;
+        }
+    }
+    if (is_loopback && b[15] == 1) return true;
+
+    bool is_v4_mapped = true;
+    for (int i = 0; i < 10; ++i) {
+        if (b[i] != 0) {
+            is_v4_mapped = false;
+            break;
+        }
+    }
+    if (is_v4_mapped && b[10] == 0xFF && b[11] == 0xFF) {
+        uint32_t v4 = (static_cast<uint32_t>(b[12]) << 24) |
+                      (static_cast<uint32_t>(b[13]) << 16) |
+                      (static_cast<uint32_t>(b[14]) << 8) |
+                      static_cast<uint32_t>(b[15]);
+        return is_blocked_ipv4(v4);
+    }
+
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B &&
+        b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+        b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0) {
+        uint32_t v4 = (static_cast<uint32_t>(b[12]) << 24) |
+                      (static_cast<uint32_t>(b[13]) << 16) |
+                      (static_cast<uint32_t>(b[14]) << 8) |
+                      static_cast<uint32_t>(b[15]);
+        return is_blocked_ipv4(v4);
+    }
+
+    bool first_12_zero = true;
+    for (int i = 0; i < 12; ++i) {
+        if (b[i] != 0) {
+            first_12_zero = false;
+            break;
+        }
+    }
+    if (first_12_zero) return true;
+
+    if ((b[0] & 0xFEu) == 0xFCu) return true;                  // fc00::/7
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true; // fe80::/10
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true; // fec0::/10
+    if (b[0] == 0xFFu) return true;                            // ff00::/8
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) {
+        return true; // 2001:db8::/32
+    }
+    return false;
+}
+
+/// 校验 web_fetch 目标 URL：只允许公网可路由的 http(s) 地址，拒绝回环/内网/保留段。
+inline bool validate_public_http_url(const std::string &url,
+                                     std::string &out_err)
+{
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7F) {
+            out_err = "URL 含非法空白或控制字符。";
+            return false;
+        }
+    }
+
+    size_t scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) {
+        out_err = "仅支持 http:// 或 https:// 协议的 URL。";
+        return false;
+    }
+    std::string scheme = url.substr(0, scheme_end);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (scheme != "http" && scheme != "https") {
+        out_err = "仅支持 http:// 或 https:// 协议的 URL。";
+        return false;
+    }
+
+    const size_t auth_start = scheme_end + 3;
+    size_t auth_end = url.find_first_of("/?#", auth_start);
+    if (auth_end == std::string::npos) auth_end = url.size();
+    const std::string authority = url.substr(auth_start, auth_end - auth_start);
+    if (authority.empty()) {
+        out_err = "URL 缺少主机名。";
+        return false;
+    }
+    if (authority.find('@') != std::string::npos) {
+        out_err = "URL 不允许包含认证信息（@）。";
+        return false;
+    }
+
+    std::string host;
+    std::string port_str;
+    if (authority.front() == '[') {
+        size_t close = authority.find(']');
+        if (close == std::string::npos || close <= 1) {
+            out_err = "URL 中的 IPv6 地址格式无效。";
+            return false;
+        }
+        host = authority.substr(1, close - 1);
+        if (host.find('%') != std::string::npos) {
+            out_err = "URL 不允许包含 IPv6 区域标识。";
+            return false;
+        }
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') {
+                out_err = "URL 主机格式无效。";
+                return false;
+            }
+            port_str = authority.substr(close + 2);
+        }
+    }
+    else {
+        size_t colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            host = authority.substr(0, colon);
+            port_str = authority.substr(colon + 1);
+        }
+        else {
+            host = authority;
+        }
+    }
+
+    if (!port_str.empty()) {
+        if (!std::all_of(port_str.begin(), port_str.end(),
+                         [](unsigned char c) { return std::isdigit(c); })) {
+            out_err = "URL 端口号无效。";
+            return false;
+        }
+        try {
+            long p = std::stol(port_str);
+            if (p < 1 || p > 65535) {
+                out_err = "URL 端口号超出范围。";
+                return false;
+            }
+        }
+        catch (...) {
+            out_err = "URL 端口号无效。";
+            return false;
+        }
+    }
+
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.empty()) {
+        out_err = "URL 缺少主机名。";
+        return false;
+    }
+
+    auto has_suffix = [](const std::string &s, const std::string &suf) {
+        return s.size() >= suf.size() &&
+               s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    if (host == "localhost" || has_suffix(host, ".localhost") ||
+        has_suffix(host, ".local") || has_suffix(host, ".internal")) {
+        out_err = "禁止抓取本地或内网地址。";
+        return false;
+    }
+
+    struct addrinfo hints {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = nullptr;
+    int gai = getaddrinfo(host.c_str(), nullptr, &hints, &res);
+    if (gai != 0 || res == nullptr) {
+        out_err = "无法解析目标主机名。";
+        return false;
+    }
+
+    bool saw_addr = false;
+    bool blocked = false;
+    for (struct addrinfo *p = res; p != nullptr; p = p->ai_next) {
+        if (p->ai_family == AF_INET) {
+            saw_addr = true;
+            const auto *sin =
+                reinterpret_cast<const struct sockaddr_in *>(p->ai_addr);
+            if (is_blocked_ipv4(ntohl(sin->sin_addr.s_addr))) {
+                blocked = true;
+                break;
+            }
+        }
+        else if (p->ai_family == AF_INET6) {
+            saw_addr = true;
+            const auto *sin6 =
+                reinterpret_cast<const struct sockaddr_in6 *>(p->ai_addr);
+            if (is_blocked_ipv6(sin6->sin6_addr)) {
+                blocked = true;
+                break;
+            }
+        }
+        else {
+            blocked = true;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+
+    if (!saw_addr) {
+        out_err = "目标主机未解析出有效 IP 地址。";
+        return false;
+    }
+    if (blocked) {
+        out_err = "禁止抓取回环、内网或保留网段地址。";
+        return false;
+    }
+    return true;
 }
 
 } // namespace openai_internal

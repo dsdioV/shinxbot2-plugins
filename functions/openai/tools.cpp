@@ -271,8 +271,14 @@ std::string gpt3_5::tool_web_fetch(const std::string &url, int max_chars,
 
     std::string u = trim(url);
     if (u.empty()) return "URL 为空。";
-    if (!starts_with(u, "http://") && !starts_with(u, "https://")) {
-        return "仅支持 http:// 或 https:// 协议的 URL。";
+    std::string url_err;
+    if (!openai_internal::validate_public_http_url(u, url_err)) {
+        if (conf.p != nullptr) {
+            conf.p->setlog(LOG::WARNING,
+                           "openai: web_fetch blocked url=" + u +
+                               " reason=" + url_err);
+        }
+        return url_err;
     }
 
     int limit = web_fetch_max_chars;
