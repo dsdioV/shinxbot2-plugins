@@ -317,8 +317,11 @@ void gpt3_5::save_file()
         }
         J["mcp_servers"] = arr;
     }
-    writefile(bot_config_path(nullptr, "features/openai/openai.json"),
-              J.toStyledString());
+    const std::string cfg_path =
+        bot_config_path(nullptr, "features/openai/openai.json");
+    if (!openai_internal::write_text_atomic(cfg_path, J.toStyledString())) {
+        set_global_log(LOG::ERROR, "openai: atomic write failed: " + cfg_path);
+    }
 }
 
 gpt3_5::ResolvedModeConfig gpt3_5::resolve_mode_config(const std::string &mode)
@@ -479,9 +482,11 @@ void gpt3_5::save_history(int64_t id)
     Json::Value J;
     J["pre_prompt"] = pre_default[id];
     J["history"] = history[id];
-    writefile(
-        bot_config_path(nullptr, "gpt3_5/" + std::to_string(id) + ".json"),
-        J.toStyledString());
+    const std::string hist_path =
+        bot_config_path(nullptr, "gpt3_5/" + std::to_string(id) + ".json");
+    if (!openai_internal::write_text_atomic(hist_path, J.toStyledString())) {
+        set_global_log(LOG::ERROR, "openai: atomic write failed: " + hist_path);
+    }
 }
 
 void gpt3_5::fallback_trim_history(int64_t id, int rounds)

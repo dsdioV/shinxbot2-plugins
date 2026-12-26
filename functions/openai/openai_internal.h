@@ -134,6 +134,43 @@ inline bool write_binary(const std::filesystem::path &path, const std::string &d
     return f.good();
 }
 
+/// 原子写文件：先写同目录临时文件并校验写入成功，再 rename 覆盖目标。
+inline bool write_text_atomic(const std::filesystem::path &path,
+                              const std::string &data)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        fs::create_directories(path.parent_path(), ec);
+        if (ec) return false;
+    }
+
+    static std::atomic<uint64_t> seq{0};
+    const fs::path tmp_path =
+        path.string() + ".tmp." + std::to_string(static_cast<long>(getpid())) +
+        "." + std::to_string(++seq);
+
+    {
+        std::ofstream f(tmp_path,
+                        std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        f.flush();
+        if (!f.good()) {
+            f.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+    }
+
+    fs::rename(tmp_path, path, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+    return true;
+}
+
 /// SHA-256（十六进制）。只用于图片内容寻址去重，不是安全用途。
 inline std::string sha256_hex(const std::string &data)
 {
