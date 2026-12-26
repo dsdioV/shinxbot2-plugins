@@ -14,8 +14,9 @@ private:
 
     void load();
     void save();
-    std::string get_reply_message(const std::string &message,
-                                  const msg_meta &conf);
+    bool get_reply_message(const std::string &message,
+                           const msg_meta &conf, std::string &out_reply,
+                           std::string &out_err);
     void send_reply_by_trigger(groupid_t group_id, const std::string &trigger,
                               const msg_meta &conf);
 

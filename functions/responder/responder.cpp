@@ -19,10 +19,16 @@ void Responder::process(std::string message, const msg_meta &conf)
         if (conf.message_type == "private" ||
             std::get<0>(it->second) == conf.group_id) {
             std::string trigger = std::get<1>(it->second);
-            replies[std::get<0>(it->second)][trigger] =
-                get_reply_message(message, conf);
-            save();
-            conf.p->cq_send("添加成功", conf);
+            std::string reply_content;
+            std::string err;
+            if (get_reply_message(message, conf, reply_content, err)) {
+                replies[std::get<0>(it->second)][trigger] = reply_content;
+                save();
+                conf.p->cq_send("添加成功", conf);
+            }
+            else {
+                conf.p->cq_send("添加失败：" + err, conf);
+            }
         }
         is_adding.erase(it);
         return;
@@ -69,9 +75,16 @@ void Responder::process(std::string message, const msg_meta &conf)
         }
         std::string trigger = trim(body.substr(0, space_pos));
         std::string response = trim(body.substr(space_pos + 1));
-        replies[group_id][trigger] = get_reply_message(response, conf);
-        save();
-        conf.p->cq_send("添加成功", conf);
+        std::string reply_content;
+        std::string err;
+        if (get_reply_message(response, conf, reply_content, err)) {
+            replies[group_id][trigger] = reply_content;
+            save();
+            conf.p->cq_send("添加成功", conf);
+        }
+        else {
+            conf.p->cq_send("添加失败：" + err, conf);
+        }
         return true;
     };
 
@@ -320,7 +333,52 @@ bool Responder::check(std::string message, const msg_meta &conf)
 }
 std::string Responder::help() { return "固定消息回复功能：reply.help"; }
 
-std::string substitute_image(std::string res)
+static bool download_reply_image(const std::string &url,
+                                 const std::string &reply_dir,
+                                 const std::string &file,
+                                 std::string &out_abs_path,
+                                 std::string &out_err)
+{
+    if (file.empty() || url.empty()) {
+        out_err = "图片缺少文件名或下载地址";
+        return false;
+    }
+    const fs::path local_path = fs::path(reply_dir) / file;
+    try {
+        download(url, reply_dir + "/", file);
+    }
+    catch (const std::string &e) {
+        std::error_code ec;
+        fs::remove(local_path, ec);
+        out_err = "图片下载失败（" + e + "）";
+        return false;
+    }
+    catch (const std::exception &e) {
+        std::error_code ec;
+        fs::remove(local_path, ec);
+        out_err = std::string("图片下载失败（") + e.what() + "）";
+        return false;
+    }
+    catch (...) {
+        std::error_code ec;
+        fs::remove(local_path, ec);
+        out_err = "图片下载失败（未知异常）";
+        return false;
+    }
+
+    std::error_code ec;
+    if (!fs::exists(local_path, ec) || fs::file_size(local_path, ec) == 0 || ec) {
+        fs::remove(local_path, ec);
+        out_err = "图片下载后为空文件，未保存该回复";
+        return false;
+    }
+
+    out_abs_path = fs::absolute(local_path).string();
+    return true;
+}
+
+static bool substitute_image(std::string res, std::string &out_res,
+                             std::string &out_err)
 {
     const std::string reply_dir = bot_resource_path("reply");
     fs::create_directories(reply_dir);
@@ -329,9 +387,6 @@ std::string substitute_image(std::string res)
         pos2 = res.find("]", pos);
         if (pos2 == std::string::npos)
             break;
-        // download image into reply resource directory and replace with
-        // [CQ:image,file=path]
-        // [CQ:image,file=6AA2D5B11C7E295E597F3B2FD4B8DA6A.png,file_size=25914,sub_type=0,summary=,url=https://multimedia.nt.qq.com.cn/download?appid=1407&amp;fileid=EhQRn4b5aR_1IgECnZRSkB1eBRH8pxi6ygEg_woogeGpycCBkwMyBHByb2RQgL2jAVoQahNtvJKvteI2QkTRO5r_bHoCFrWCAQJuag&amp;rkey=CAESMCWmpmpkAP-qo8ncknjnBE0aQyAcvo5UCpcXGzO1taNxCiwH8pvTrjQqQxj3nyYZgg]
         pos_file = res.find("file=", pos);
         pos_url = res.find("url=", pos);
         if (pos_file == std::string::npos || pos_url == std::string::npos ||
@@ -349,80 +404,109 @@ std::string substitute_image(std::string res)
             url_end = pos2;
         }
         std::string url = res.substr(pos_url + 4, url_end - pos_url - 4);
-        std::string local_path = reply_dir + "/" + file;
-        try {
-            download(cq_decode(url), reply_dir + "/", file);
-            res.replace(pos, pos2 - pos + 1,
-                        "[CQ:image,file=file://" +
-                            fs::absolute(fs::path(local_path)).string() +
-                            ",id=40000]");
+        std::string abs_path;
+        if (!download_reply_image(cq_decode(url), reply_dir, file, abs_path,
+                                  out_err)) {
+            return false;
         }
-        catch (...) {
-            pos = pos2 + 1;
-            continue;
-        }
+        std::string replacement =
+            "[CQ:image,file=file://" + abs_path + ",id=40000]";
+        res.replace(pos, pos2 - pos + 1, replacement);
+        pos += replacement.size();
     }
-    return res;
+    out_res = std::move(res);
+    return true;
 }
-Json::Value substitue_image(const Json::Value &J)
+
+static bool substitute_image_json(const Json::Value &J, Json::Value &out_res,
+                                  std::string &out_err)
 {
     const std::string reply_dir = bot_resource_path("reply");
     fs::create_directories(reply_dir);
     Json::Value res = J;
     for (Json::Value &item : res) {
-        if (item["type"].asString() == "image") {
-            download(item["data"]["url"].asString(), reply_dir + "/",
-                     item["data"]["file"].asString());
+        if (item.isObject() && item["type"].isString() &&
+            item["type"].asString() == "image") {
+            const Json::Value &data = item["data"];
+            const std::string url =
+                (data.isObject() && data["url"].isString())
+                    ? data["url"].asString()
+                    : "";
+            const std::string file =
+                (data.isObject() && data["file"].isString())
+                    ? data["file"].asString()
+                    : "";
+            std::string abs_path;
+            if (!download_reply_image(url, reply_dir, file, abs_path,
+                                      out_err)) {
+                return false;
+            }
             Json::Value parsed;
-            parsed["file"] =
-                "file://" + fs::absolute(fs::path(reply_dir) /
-                                         item["data"]["file"].asString())
-                                .string();
+            parsed["file"] = "file://" + abs_path;
             parsed["id"] = "40000";
             item["data"] = parsed;
         }
     }
-    return res;
+    out_res = std::move(res);
+    return true;
 }
-Json::Value substitute_Json(const Json::Value &J)
+
+static bool substitute_Json(const Json::Value &J, Json::Value &out_res,
+                            std::string &out_err)
 {
-    Json::Value res;
+    Json::Value res(Json::arrayValue);
     for (const Json::Value &item : J) {
+        Json::Value substituted_msg;
+        if (!substitute_image_json(item["message"], substituted_msg, out_err)) {
+            return false;
+        }
         Json::Value parsed;
         parsed["type"] = "node";
         parsed["data"]["user_id"] = item["user_id"];
         parsed["data"]["nickname"] = item["sender"]["nickname"];
-        parsed["data"]["content"] =
-            messageArr_to_string(substitue_image(item["message"]));
+        parsed["data"]["content"] = messageArr_to_string(substituted_msg);
         parsed["data"]["time"] = item["time"];
         res.append(parsed);
     }
-    return res;
+    out_res = std::move(res);
+    return true;
 }
 
-std::string Responder::get_reply_message(const std::string &message,
-                                         const msg_meta &conf)
+bool Responder::get_reply_message(const std::string &message,
+                                  const msg_meta &conf, std::string &out_reply,
+                                  std::string &out_err)
 {
-    std::string res;
     if (message.find("[CQ:forward") != std::string::npos) {
         Json::Value J;
         J["message_id"] = conf.message_id;
         J = string_to_json(conf.p->cq_send("get_forward_msg", J));
         if (J["retcode"].asInt() == 0) {
             J = J["data"];
-            J["messages"] = substitute_Json(J["messages"]);
-            return "[fwd]" + J.toStyledString();
+            Json::Value sub;
+            if (!substitute_Json(J["messages"], sub, out_err)) {
+                conf.p->setlog(LOG::WARNING,
+                               "responder: forward image download failed: " +
+                                   out_err);
+                return false;
+            }
+            J["messages"] = sub;
+            out_reply = "[fwd]" + J.toStyledString();
+            return true;
         }
         else {
             conf.p->setlog(LOG::ERROR, "Failed to get forward message: " +
                                            J.toStyledString());
-            conf.p->cq_send("获取转发消息失败", conf);
-            return "";
+            out_err = "获取转发消息失败";
+            return false;
         }
     }
     else {
-        res = message;
-        return substitute_image(res);
+        if (!substitute_image(message, out_reply, out_err)) {
+            conf.p->setlog(LOG::WARNING,
+                           "responder: image download failed: " + out_err);
+            return false;
+        }
+        return true;
     }
 }
 
