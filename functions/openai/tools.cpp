@@ -638,6 +638,8 @@ Json::Value gpt3_5::run_chat_with_tools(Json::Value request, size_t keyid,
     static const int kMaxEmptyRetries = 2;
     int empty_body_retries = 0;
     static const int kMaxEmptyBodyRetries = 3;
+    int bad_body_retries = 0;
+    static const int kMaxBadBodyRetries = 1;
 
     auto looks_like_empty_upstream = [](const Json::Value &r) {
         if (!r.isObject()) return false;
@@ -734,6 +736,23 @@ Json::Value gpt3_5::run_chat_with_tools(Json::Value request, size_t keyid,
             }
         }
         catch (const std::string &e) {
+            const bool is_transient_500_bad_body =
+                e.find("status=500") != std::string::npos &&
+                (e.find("bad_response_body") != std::string::npos ||
+                 e.find("unexpected end of JSON input") != std::string::npos);
+            if (is_transient_500_bad_body &&
+                bad_body_retries < kMaxBadBodyRetries) {
+                ++bad_body_retries;
+                conf.p->setlog(
+                    LOG::WARNING,
+                    "openai: 上游 500 bad_response_body，重试第 " +
+                        std::to_string(bad_body_retries) + " 次: " + e);
+                set_session_stage(task_id, "上游响应截断，重试第 " +
+                                           std::to_string(bad_body_retries) +
+                                           " 次");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
             Json::Value err;
             err["error"]["message"] = e;
             return err;
