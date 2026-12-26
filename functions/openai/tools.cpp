@@ -244,14 +244,15 @@ std::string gpt3_5::tool_web_search(const std::string &query,
     Json::Value out(Json::arrayValue);
     int idx = 0;
     for (const auto &r : results) {
+        if (!r.isObject()) continue;
         if (++idx > search_count) break;
         Json::Value item;
-        item["title"] = r.get("title", "").asString();
-        item["url"] = r.get("url", "").asString();
-        std::string body = r.get("summary", "").asString();
-        if (body.empty()) body = r.get("snippet", "").asString();
+        item["title"] = openai_internal::json_to_string(r["title"]);
+        item["url"] = openai_internal::json_to_string(r["url"]);
+        std::string body = openai_internal::json_to_string(r["summary"]);
+        if (body.empty()) body = openai_internal::json_to_string(r["snippet"]);
         item["summary"] = body;
-        std::string date = r.get("date", "").asString();
+        std::string date = openai_internal::json_to_string(r["date"]);
         if (!date.empty()) item["date"] = date;
         out.append(item);
     }
@@ -489,17 +490,27 @@ std::string gpt3_5::exec_tool_call(const Json::Value &call,
         return "工具参数解析失败，请重新组织参数后重试。";
     }
 
+    if (!args.isObject()) {
+        return "工具参数必须为 JSON 对象，请重新组织参数后重试。";
+    }
+
     if (name == "web_search" && mcfg.search_enabled && search_enabled) {
-        return tool_web_search(args.get("query", "").asString(), conf);
+        return tool_web_search(
+            openai_internal::json_to_string(args["query"]), conf);
     }
     if (name == "web_fetch" && mcfg.web_fetch_enabled && web_fetch_enabled) {
-        int mc = args.get("max_chars", 0).asInt();
-        return tool_web_fetch(args.get("url", "").asString(), mc, conf);
+        int mc = static_cast<int>(
+            openai_internal::json_to_int64(args["max_chars"], 0));
+        return tool_web_fetch(
+            openai_internal::json_to_string(args["url"]), mc, conf);
     }
     if (name == "bash" && can_use_bash(conf, mcfg)) {
-        return tool_bash(args.get("command", "").asString(),
-                         args.get("workdir", "").asString(),
-                         args.get("timeout_sec", 0).asInt(), conf);
+        return tool_bash(
+            openai_internal::json_to_string(args["command"]),
+            openai_internal::json_to_string(args["workdir"]),
+            static_cast<int>(
+                openai_internal::json_to_int64(args["timeout_sec"], 0)),
+            conf);
     }
 
     if (mcfg.mcp_enabled) {
@@ -558,13 +569,16 @@ std::string gpt3_5::describe_request_size(const Json::Value &request,
     if (msgs.isArray()) {
         c_msgs = static_cast<int>(msgs.size());
         for (const auto &m : msgs) {
-            const std::string role = m.get("role", "").asString();
+            if (!m.isObject()) continue;
+            const std::string role = openai_internal::json_to_string(m["role"]);
             const Json::Value &content = m["content"];
             size_t sz = jlen(content);
 
             if (content.isArray()) {
                 for (const auto &part : content) {
-                    if (part.get("type", "").asString() == "image_url") {
+                    if (part.isObject() &&
+                        openai_internal::json_to_string(part["type"]) ==
+                            "image_url") {
                         n_image += jlen(part);
                         ++c_image;
                     }
@@ -668,11 +682,13 @@ Json::Value gpt3_5::run_chat_with_tools(Json::Value request, size_t keyid,
                 const Json::Value &msgs_probe = request["messages"];
                 if (msgs_probe.isArray()) {
                     for (const auto &pm : msgs_probe) {
+                        if (!pm.isObject()) continue;
                         const Json::Value &pc = pm["content"];
                         if (!pc.isArray()) continue;
                         for (const auto &part : pc) {
-                            if (part.get("type", "").asString() ==
-                                "image_url") {
+                            if (part.isObject() &&
+                                openai_internal::json_to_string(part["type"]) ==
+                                    "image_url") {
                                 has_image = true;
                                 break;
                             }

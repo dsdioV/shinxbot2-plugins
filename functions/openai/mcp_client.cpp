@@ -307,13 +307,13 @@ bool McpManager::ensure_initialized_locked(ServerState &st, std::string &err)
     if (arr.isArray()) {
         for (const auto &t : arr) {
             if (!t.isObject()) continue;
-            std::string rname = t.get("name", "").asString();
+            std::string rname = openai_internal::json_to_string(t["name"]);
             if (rname.empty()) continue;
             McpToolInfo info;
             info.server_name = st.cfg.name;
             info.remote_name = rname;
             info.exposed_name = st.cfg.tool_prefix + rname;
-            info.description = t.get("description", "").asString();
+            info.description = openai_internal::json_to_string(t["description"]);
             info.input_schema = t.isMember("inputSchema") && t["inputSchema"].isObject()
                                     ? t["inputSchema"]
                                     : Json::Value(Json::objectValue);

@@ -266,9 +266,13 @@ inline std::string message_content_text(const Json::Value &content)
             continue;
         }
         if (!part.isObject()) continue;
-        const std::string type = part.get("type", "text").asString();
+        const std::string type =
+            (!part.isMember("type") || part["type"].isNull())
+                ? std::string("text")
+                : json_to_string(part["type"]);
         if (type == "text") {
-            std::string t = part.get("text", "").asString();
+            std::string t =
+                part.isMember("text") ? json_to_string(part["text"]) : std::string();
             if (t.empty() && part.isMember("content")) {
                 t = message_content_text(part["content"]);
             }
@@ -307,36 +311,6 @@ inline std::string message_thinking_text(const Json::Value &content)
     return out;
 }
 
-/// 从文本里挑出"像是回复正文"的行：只保留含中日韩字符的行。
-///
-/// 用途：Mistral 偶发把整段回复写进 thinking 块，正文为空。此时若把
-/// thinking 原样当回复，会把英文推理过程一起发给群里；这里按行过滤，
-/// 只留中文行（bot 的输出格式就是每行 [中文]）。
-inline std::string extract_cjk_lines(const std::string &s)
-{
-    std::string out;
-    size_t pos = 0;
-    while (pos <= s.size()) {
-        size_t eol = s.find('\n', pos);
-        if (eol == std::string::npos) eol = s.size();
-        std::string line = s.substr(pos, eol - pos);
-        pos = eol + 1;
-
-        bool has_cjk = false;
-        for (size_t i = 0; i + 2 < line.size() + 1 && i < line.size(); ++i) {
-            const unsigned char c = static_cast<unsigned char>(line[i]);
-            if (c >= 0xE0) { has_cjk = true; break; }
-        }
-        if (!has_cjk) {
-            if (eol == s.size()) break;
-            continue;
-        }
-        if (!trim(line).empty()) out += trim(line) + "\n";
-        if (eol == s.size()) break;
-    }
-    return trim(out);
-}
-
 inline int64_t estimate_text_tokens(const std::string &s)
 {
     int64_t ascii = 0, cjk = 0;
@@ -363,9 +337,12 @@ inline int64_t content_tokens(const Json::Value &content)
 
     int64_t total = 0;
     for (const auto &part : content) {
-        std::string type = part.get("type", "").asString();
+        if (!part.isObject()) continue;
+        std::string type =
+            part.isMember("type") ? json_to_string(part["type"]) : std::string();
         if (type == "text") {
-            total += estimate_text_tokens(part.get("text", "").asString());
+            total += estimate_text_tokens(
+                part.isMember("text") ? json_to_string(part["text"]) : std::string());
         }
         else if (type == "image_ref" || type == "image_url") {
             total += kImageTokens;
