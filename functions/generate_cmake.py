@@ -52,8 +52,23 @@ def generate_cmake(cname, directory):
     except OSError as e:
         print(f"Failed to create directory or write file: {e}")
 import os
+def is_plugin_dir(base_directory, name):
+    if name.startswith(".") or name == "build":
+        return False
+    full_path = os.path.join(base_directory, name)
+    if not os.path.isdir(full_path):
+        return False
+    return any(
+        entry.endswith((".cpp", ".cc", ".cxx", ".c"))
+        for entry in os.listdir(full_path)
+    )
+
+
 def generate_all_cmake(base_directory):
-    subdirectories = [name for name in os.listdir(base_directory) if os.path.isdir(os.path.join(base_directory, name))]
+    subdirectories = sorted(
+        name for name in os.listdir(base_directory)
+        if is_plugin_dir(base_directory, name)
+    )
     for subdir in subdirectories:
         cname = subdir  # Use the directory name as {CNAME}
         directory = os.path.join(base_directory, subdir)

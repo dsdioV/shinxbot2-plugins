@@ -1,14 +1,17 @@
 #!/bin/bash
+set -euo pipefail
 
 compile_cmake() {
     local directory="$1"
     echo "Compiling CMake project in: $directory"
-    cd "$directory"
-    mkdir -p build  # Create build directory if not exists
-    cd build
-    cmake -DCMAKE_BUILD_TYPE=Release ..
-    make -j1
-    cd ../..
+    (
+        set -euo pipefail
+        cd "$directory"
+        mkdir -p build  # Create build directory if not exists
+        cd build
+        cmake -DCMAKE_BUILD_TYPE=Release ..
+        make -j1
+    )
 }
 
 export -f compile_cmake  # Export function for parallel execution
